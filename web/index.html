@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Mini Search</title>
+  <style>
+    body{font-family:system-ui,Arial;margin:24px}
+    input{width:60%;padding:8px}
+    button{padding:8px}
+    .result{margin:8px 0;padding:8px;border-bottom:1px solid #eee}
+    .score{color:#666;font-size:0.9em}
+    .sugg-active{background:#f0f6ff}
+  </style>
+</head>
+<body>
+  <h2>Mini Search</h2>
+  <input id="q" placeholder="enter query" autocomplete="off"/>
+  <div id="suggestions" style="position:relative"></div>
+  <select id="method">
+    <option value="bm25">BM25</option>
+    <option value="tfidf">TF-IDF</option>
+  </select>
+  <button onclick="search()">Search</button>
+  <div id="results"></div>
+  <div style="margin-top:12px">
+    <button id="prev" onclick="changePage(-1)" disabled>Prev</button>
+    <span id="pageInfo" style="margin:0 8px">Page 1</span>
+    <button id="next" onclick="changePage(1)" disabled>Next</button>
+  </div>
+
+  <script>
+    let currentPage = 1;
+    const perPage = 5;
+    let suggestType = 'prefix';
+    let suggestBox;
+    let suggestItems = [];
+    let suggestIndex = -1;
+    function debounce(fn, ms=200){
+      let t;
+      return (...a)=>{ clearTimeout(t); t = setTimeout(()=>fn(...a), ms); }
+    }
+
+    function renderSuggestions(items, isNext){
+      if(!suggestBox) suggestBox = document.getElementById('suggestions');
+      let html = '<div style="background:#fff;border:1px solid #ddd;padding:6px;max-width:60%;">';
+      items.forEach(it=>{ html += `<div class="sugg" style="padding:4px;cursor:pointer">${it}</div>` });
+      html += '</div>';
+      suggestBox.innerHTML = html;
+      suggestItems = Array.from(suggestBox.querySelectorAll('.sugg'));
+      suggestIndex = -1;
+      Array.from(suggestBox.querySelectorAll('.sugg')).forEach((el,i)=>{
+        el.addEventListener('click', ()=>{
+          const qel = document.getElementById('q');
+          if(isNext){ qel.value = qel.value + (qel.value.endsWith(' ') ? '' : ' ') + el.innerText + ' '; }
+          else {
+            // replace last token
+            const parts = qel.value.split(/(\s+)/);
+            // find last non-space token index
+            let idx = parts.length-1;
+            while(idx>=0 && parts[idx].trim()==='') idx--;
+            if(idx<0){ qel.value = el.innerText + ' '; }
+            else { parts[idx] = el.innerText; qel.value = parts.join(''); }
+          }
+          suggestBox.innerHTML = '';
+          qel.focus();
+        })
+      })
+    }
+
+    const fetchSuggest = debounce(async function(){
+      const q = document.getElementById('q').value;
+      if(q.endsWith(' ')){
+        // predict next
+        const res = await fetch(`http://localhost:8000/suggest?q=${encodeURIComponent(q)}&mode=next&k=6`);
+        if(!res.ok) return;
+        const items = await res.json();
+        renderSuggestions(items, true);
+      } else {
+        // prefix complete last token
+        const last = q.split(/\s+/).pop();
+        if(!last) { document.getElementById('suggestions').innerHTML=''; return }
+        const res = await fetch(`http://localhost:8000/suggest?q=${encodeURIComponent(last)}&mode=prefix&k=6`);
+        if(!res.ok) return;
+        const items = await res.json();
+        renderSuggestions(items, false);
+      }
+    }, 200);
+
+    document.addEventListener('click', (e)=>{ if(!document.getElementById('suggestions').contains(e.target)) document.getElementById('suggestions').innerHTML=''; })
+    const qel = document.getElementById('q');
+    qel.addEventListener('input', fetchSuggest);
+    qel.addEventListener('keydown', (e)=>{
+      if(!suggestItems || suggestItems.length===0) return;
+      if(e.key === 'ArrowDown'){
+        e.preventDefault();
+        suggestIndex = Math.min(suggestItems.length-1, suggestIndex+1);
+        suggestItems.forEach((el,i)=> el.classList.toggle('sugg-active', i===suggestIndex));
+      } else if(e.key === 'ArrowUp'){
+        e.preventDefault();
+        suggestIndex = Math.max(0, suggestIndex-1);
+        suggestItems.forEach((el,i)=> el.classList.toggle('sugg-active', i===suggestIndex));
+      } else if(e.key === 'Enter' || e.key === 'Tab'){
+        if(suggestIndex >= 0 && suggestItems[suggestIndex]){
+          e.preventDefault();
+          suggestItems[suggestIndex].click();
+        }
+      } else if(e.key === 'Escape'){
+        document.getElementById('suggestions').innerHTML='';
+        suggestItems = [];
+        suggestIndex = -1;
+      }
+    });
+
+    function escapeHtml(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+    function highlight(text, q){
+      const terms = q.trim().split(/\s+/).filter(Boolean).map(t=>t.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'));
+      if(terms.length===0) return escapeHtml(text);
+      const re = new RegExp('(' + terms.join('|') + ')','ig');
+      return escapeHtml(text).replace(re, '<mark>$1</mark>');
+    }
+
+    async function search(page=1){
+      const q = document.getElementById('q').value;
+      const method = document.getElementById('method').value;
+      if(!q) return;
+      currentPage = page;
+      const res = await fetch(`http://localhost:8000/search?q=${encodeURIComponent(q)}&method=${method}&per_page=${perPage}&page=${page}`);
+      if(!res.ok){ alert('API not available. Start the server at port 8000.'); return }
+      const data = await res.json();
+      const out = document.getElementById('results');
+      out.innerHTML = '';
+      // Render phrase-like suggestions as a short list above results if query is short
+      if(q.split(/\s+/).length <= 2){
+        const phrases = data.filter(d=> d.url === undefined && d.includes && d.includes(' '));
+        // older servers return plain strings in suggest; when using /search this block does nothing
+      }
+      data.forEach(r=>{
+        const el = document.createElement('div'); el.className='result';
+        const snippetHTML = r.snippet_html ? r.snippet_html : highlight(r.snippet, q);
+        el.innerHTML = `<div><a href="${r.url}" target="_blank">${r.url}</a></div><div class='score'>score: ${r.score.toFixed(4)}</div><div>${snippetHTML}</div>`;
+        out.appendChild(el);
+      });
+      document.getElementById('pageInfo').innerText = `Page ${currentPage}`;
+      document.getElementById('prev').disabled = (currentPage<=1);
+      document.getElementById('next').disabled = (data.length < perPage);
+    }
+
+    function changePage(delta){
+      const next = currentPage + delta;
+      if(next<1) return;
+      search(next);
+    }
+  </script>
+</body>
+</html>
